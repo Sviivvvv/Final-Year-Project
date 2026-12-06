@@ -20,23 +20,39 @@ from transformers import RobertaConfig, RobertaModel, AutoTokenizer
 # Config
 # ---------------------------------------------------------------------------
 
-CHECKPOINT_PATH = os.environ.get("COMPONENT1_CHECKPOINT_PATH", "./checkpoints/component1_v10.pt")
-MAX_LENGTH = 128  # tokens per sentence; bug report sentences are typically short
-
-# Thresholds for the v10 checkpoint (selected via a macro-F1-based checkpoint
-# criterion, with the sampler extended to also oversample S2R-positive rows).
-# Checkpoint verified via SHA-256 hash confirmation on reload, matching the
-# in-session training metrics exactly: macro-F1 0.747, up from the prior
-# checkpoint's 0.698. Thresholds are re-tuned for this checkpoint specifically
-# and do not carry over to other checkpoints, since optimal decision
-# boundaries shift with training.
-# Note: quality_head outputs P(LOW), not P(HIGH) — see classify_sentence() below.
-THRESHOLDS = {
-    "OB": 0.40,
-    "EB": 0.55,
-    "S2R": 0.85,
-    "QUALITY": 0.70,
+# Which checkpoint to serve. v12b is the default (best test macro-F1, 0.780).
+# Set COMPONENT1_MODEL=v10 to roll back to the previous model.
+# Thresholds were tuned on the validation split for each checkpoint and do not
+# carry over between checkpoints.
+# Note: quality_head outputs P(LOW), not P(HIGH) - see classify_sentences() below.
+MODELS = {
+    # v10: one sentence per input. Test macro-F1 0.747 (OB 0.810, EB 0.729, S2R 0.701).
+    # SHA-256 171562925ab687a875d892a38f4c91ada25569e39fc6a27609cfb69b221842e5
+    "v10": {
+        "checkpoint": "./checkpoints/component1_v10.pt",
+        "use_context": False,
+        "thresholds": {"OB": 0.40, "EB": 0.55, "S2R": 0.85, "QUALITY": 0.70},
+    },
+    # v12b: each sentence is paired with the sentence before it in the same report,
+    # as <s> sentence </s></s> previous sentence </s>. Test macro-F1 0.780
+    # (OB 0.827, EB 0.783, S2R 0.732), quality F1 0.849.
+    # SHA-256 76e4d1f94a5c894634a0443186caa5d827d483497d1b7d0427791f5628e90459
+    "v12b": {
+        "checkpoint": "./checkpoints/component1_v12b.pt",
+        "use_context": True,
+        "thresholds": {"OB": 0.35, "EB": 0.55, "S2R": 0.80, "QUALITY": 0.75},
+    },
 }
+
+MODEL_VERSION = os.environ.get("COMPONENT1_MODEL", "v12b")
+if MODEL_VERSION not in MODELS:
+    raise ValueError(f"COMPONENT1_MODEL must be one of {sorted(MODELS)}, got {MODEL_VERSION!r}")
+CHECKPOINT_PATH = os.environ.get("COMPONENT1_CHECKPOINT_PATH", MODELS[MODEL_VERSION]["checkpoint"])
+USE_CONTEXT = MODELS[MODEL_VERSION]["use_context"]
+THRESHOLDS = MODELS[MODEL_VERSION]["thresholds"]
+MAX_LENGTH = 128  # tokens per input, same as training
+BATCH_SIZE = 16
+
 STRUCT_LABELS = ["OB", "EB", "S2R"]  # order matches struct_head's 3 output logits
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -95,6 +111,7 @@ def split_into_sentences(text: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 print(f"Using device: {DEVICE}")
+print(f"Component 1 model: {MODEL_VERSION} ({CHECKPOINT_PATH})")
 print("Loading tokenizer...")
 tokenizer = AutoTokenizer.from_pretrained("roberta-large")
 
@@ -113,23 +130,39 @@ print("Model ready.")
 # Inference helpers
 # ---------------------------------------------------------------------------
 
-@torch.no_grad()  # disables gradient tracking; inference-only, saves memory/time
-def classify_sentence(sentence: str) -> dict:
+def encode_with_context(sentence: str, previous: str) -> tuple[list[int], list[int]]:
+    """Build <s> sentence </s></s> previous </s>, padded to MAX_LENGTH.
+
+    Matches the v12b training notebook exactly: the sentence is kept whole
+    (up to 124 tokens) and only the END of the previous sentence is kept, to
+    fill the room that is left. The first sentence gets an empty context.
+    """
+    budget = MAX_LENGTH - 4
+    t = tokenizer(sentence, add_special_tokens=False)["input_ids"][:budget]
+    room = budget - len(t)
+    c = tokenizer(previous, add_special_tokens=False)["input_ids"][-room:] if room > 0 and previous else []
+    ids = [tokenizer.cls_token_id] + t + [tokenizer.sep_token_id, tokenizer.sep_token_id] + c + [tokenizer.sep_token_id]
+    pad = MAX_LENGTH - len(ids)
+    return ids + [tokenizer.pad_token_id] * pad, [1] * len(ids) + [0] * pad
+
+
+def encode_batch(sentences: list[str], previous: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+    if USE_CONTEXT:
+        pairs = [encode_with_context(s, p) for s, p in zip(sentences, previous)]
+        input_ids = torch.tensor([ids for ids, _ in pairs], dtype=torch.long)
+        attention_mask = torch.tensor([mask for _, mask in pairs], dtype=torch.long)
+        return input_ids, attention_mask
     encoded = tokenizer(
-        sentence,
+        sentences,
         truncation=True,
         max_length=MAX_LENGTH,
         padding="max_length",
         return_tensors="pt",
     )
-    input_ids = encoded["input_ids"].to(DEVICE)
-    attention_mask = encoded["attention_mask"].to(DEVICE)
+    return encoded["input_ids"], encoded["attention_mask"]
 
-    struct_logits, quality_logits = model(input_ids=input_ids, attention_mask=attention_mask)
 
-    struct_probs = torch.sigmoid(struct_logits).squeeze(0).tolist()   # [p_OB, p_EB, p_S2R]
-    quality_prob_low = torch.sigmoid(quality_logits).squeeze(0).item()  # P(LOW) — training encoded LOW=1
-
+def to_result(sentence: str, struct_probs: list[float], quality_prob_low: float) -> dict:
     fired_labels = [
         label
         for label, prob in zip(STRUCT_LABELS, struct_probs)
@@ -152,6 +185,23 @@ def classify_sentence(sentence: str) -> dict:
             "quality_low": round(quality_prob_low, 4),
         },
     }
+
+
+@torch.no_grad()  # disables gradient tracking; inference-only, saves memory/time
+def classify_sentences(sentences: list[str]) -> list[dict]:
+    """Classify the sentences of one report, in reading order."""
+    previous = [""] + sentences[:-1]  # context for v12b: the sentence before, in the same report
+    results = []
+    for i in range(0, len(sentences), BATCH_SIZE):
+        chunk = sentences[i:i + BATCH_SIZE]
+        input_ids, attention_mask = encode_batch(chunk, previous[i:i + BATCH_SIZE])
+        struct_logits, quality_logits = model(
+            input_ids=input_ids.to(DEVICE), attention_mask=attention_mask.to(DEVICE)
+        )
+        struct_probs = torch.sigmoid(struct_logits).cpu().tolist()            # [[p_OB, p_EB, p_S2R], ...]
+        quality_low = torch.sigmoid(quality_logits).squeeze(-1).cpu().tolist()  # P(LOW) - training encoded LOW=1
+        results.extend(to_result(s, sp, q) for s, sp, q in zip(chunk, struct_probs, quality_low))
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +230,7 @@ class ReportResponse(BaseModel):
 @app.post("/classify", response_model=ReportResponse)
 def classify_report(request: ReportRequest):
     sentences = split_into_sentences(request.text)
-    results = [classify_sentence(s) for s in sentences]
+    results = classify_sentences(sentences)
 
     has_ob = any(r["labels"] and "OB" in r["labels"] for r in results)
     has_eb = any(r["labels"] and "EB" in r["labels"] for r in results)
@@ -192,4 +242,4 @@ def classify_report(request: ReportRequest):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "device": str(DEVICE)}
+    return {"status": "ok", "device": str(DEVICE), "model": MODEL_VERSION}
