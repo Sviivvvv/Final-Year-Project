@@ -35,6 +35,7 @@ class ScoreResponse(BaseModel):
     deductions_applied: list
     parsed_ok: bool
     error: Optional[str]
+    model_used: Optional[str] = None
 
 
 @app.get("/health")

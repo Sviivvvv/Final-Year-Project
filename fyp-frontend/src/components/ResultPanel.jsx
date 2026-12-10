@@ -7,7 +7,7 @@ import DimensionBars from './DimensionBars.jsx';
 import ScoreRing from './ScoreRing.jsx';
 import { PointsLost, Why, Pips, StepDot } from './Messages.jsx';
 import {
-  SECTIONS, MAX_ATTEMPTS, PASS_THRESHOLD, shortIssueTag, copyText, reportAsText, tone,
+  SECTIONS, MAX_ATTEMPTS, PASS_THRESHOLD, revOf, shortIssueTag, copyText, reportAsText, tone,
 } from '../lib/format.js';
 
 const CODE_RE = /^\s*(OB|EB|S2R)\s*:\s*/i;
@@ -104,7 +104,7 @@ export default function ResultPanel({ attempt, onGoTo, editable = false, canRate
   const t = tone(score);
   const recs = attempt.recommendations ?? [];
   const lost = attempt.deductions_applied ?? [];
-  const left = Math.max(0, MAX_ATTEMPTS - attempt.attempt_number);
+  const left = Math.max(0, MAX_ATTEMPTS - revOf(attempt));
 
   const copyReport = async () => {
     const ok = await copyText(reportAsText(attempt));
@@ -127,7 +127,7 @@ export default function ResultPanel({ attempt, onGoTo, editable = false, canRate
               ? `Below the pass mark of ${PASS_THRESHOLD} with no revisions left.`
               : `Needs ${PASS_THRESHOLD - score} more points to pass. ${left} revision${left === 1 ? '' : 's'} left.`}</p>
         </div>
-        <Pips attempt={attempt.attempt_number} passed={passed} escalated={attempt.escalated} withText={false} />
+        <Pips attempt={revOf(attempt)} passed={passed} escalated={attempt.escalated} withText={false} />
       </div>
 
       {passed && (

@@ -8,7 +8,7 @@ import DimensionBars from './DimensionBars.jsx';
 import { useApp } from '../lib/app-context.js';
 import {
   SECTIONS, SECTION_NAMES, DIMENSIONS, MAX_ATTEMPTS, PASS_THRESHOLD, shortIssueTag, formatDateTime,
-  copyText, reportAsText, feedbackAsText, verdictFor,
+  copyText, reportAsText, feedbackAsText, verdictFor, revOf,
 } from '../lib/format.js';
 
 export function BotAvatar() {
@@ -90,8 +90,17 @@ export function ThinkingMessage() {
   );
 }
 
-export function IncompleteMessage({ attempt }) {
+// What to write when the structure check could not recognise a box's content.
+const MISSING_HELP = {
+  OB:  'describe what actually happened, for example the wrong result or the exact error message you saw.',
+  EB:  'describe the result you expected instead, for example "The confirmation page should open and show the order number."',
+  S2R: 'list the actions that lead to the problem, one per line, for example "Open /checkout" then "Click Pay now".',
+};
+
+export function IncompleteMessage({ attempt, onSendAnyway = null, sending = false }) {
   const missing = attempt.missing_sections ?? [];
+  // Older reports: a rejection used up a try and could escalate.
+  const legacy = attempt.revision == null;
   const escalated = attempt.escalated;
   return (
         <div className="card assess">
@@ -101,9 +110,11 @@ export function IncompleteMessage({ attempt }) {
               <h3>{escalated ? 'Sent to a manager' : 'Something is missing'}</h3>
               <p>{escalated
                 ? 'The report was still missing a part after three tries, so a manager will take a look.'
-                : 'A report needs all three parts before it can be scored. Add the missing part and send it again.'}</p>
+                : 'Each box needs to contain its own kind of information before the report can be scored. Fix the box below and send it again.'}</p>
             </div>
-            <Pips attempt={attempt.attempt_number} passed={false} escalated={escalated} />
+            {legacy
+              ? <Pips attempt={revOf(attempt)} passed={false} escalated={escalated} />
+              : <span className="chip chip-quiet">Did not use a revision</span>}
           </div>
           <div className="assess-sec">
             <h4>Missing</h4>
@@ -113,10 +124,18 @@ export function IncompleteMessage({ attempt }) {
                 return <span key={code} className={`chip tag-${code}`}>{s && <StepDot s={s} />}{SECTION_NAMES[code] ?? code}</span>;
               })}
             </div>
-            <p className="muted" style={{ marginTop: 10, fontSize: 13.5 }}>
-              Tip: write the missing part as a full sentence. For Expected Behaviour, use the word "should".
-            </p>
+            <ul className="muted" style={{ marginTop: 10, fontSize: 13.5, paddingLeft: 18 }}>
+              {missing.map(code => <li key={code}><b>{SECTION_NAMES[code] ?? code}:</b> {MISSING_HELP[code]}</li>)}
+            </ul>
           </div>
+          {onSendAnyway && (
+            <div className="assess-sec send-anyway">
+              <p className="muted" style={{ fontSize: 13.5 }}>
+                The structure check is automatic and sometimes misses a part that is there. If you are sure every box is filled in correctly, you can send the report for scoring as it is. That uses one revision.
+              </p>
+              <button className="btn btn-sm" onClick={onSendAnyway} disabled={sending}>Send anyway</button>
+            </div>
+          )}
         </div>
   );
 }
@@ -216,7 +235,7 @@ export function AssessmentCard({ attempt, canRate = false }) {
           <h3>{attempt.escalated ? 'Sent to a manager' : v.title}</h3>
           <p>{attempt.escalated ? `It scored ${score}, below the ${PASS_THRESHOLD} needed, and has no tries left. A manager will review it.` : v.sub}</p>
         </div>
-        <Pips attempt={attempt.attempt_number} passed={passed} escalated={attempt.escalated} />
+        <Pips attempt={revOf(attempt)} passed={passed} escalated={attempt.escalated} />
       </div>
 
       <div className="assess-body">
@@ -293,7 +312,7 @@ export function Transcript({ attempts, canRate = false }) {
     <>
       {attempts.map((a, i) => (
         <div key={a.report_id} data-last-attempt={i === attempts.length - 1 ? 'true' : undefined}>
-          {attempts.length > 1 && <div className="attempt-label">Try {a.attempt_number}</div>}
+          {attempts.length > 1 && <div className="attempt-label">Try {revOf(a)}</div>}
           <UserBubble attempt={a} />
           {a.status === 'rejected_incomplete'
             ? <IncompleteMessage attempt={a} />

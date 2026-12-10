@@ -5,12 +5,21 @@ import {
 } from 'lucide-react';
 import { useApp } from '../lib/app-context.js';
 import {
-  EMPTY_FIELDS, EXAMPLES, MAX_ATTEMPTS, PASS_THRESHOLD, DIMENSIONS, SECTIONS, SECTION_NAMES, refId, formatDateTime, shortIssueTag, copyText, reportAsText,
+  EMPTY_FIELDS, EXAMPLES, MAX_ATTEMPTS, PASS_THRESHOLD, DIMENSIONS, SECTIONS, SECTION_NAMES, refId, formatDateTime, shortIssueTag, copyText, reportAsText, revOf, revisionsUsed,
 } from '../lib/format.js';
 import { IncompleteMessage, ReviewNote, StepDot } from '../components/Messages.jsx';
 import ResultPanel, { groupRecs } from '../components/ResultPanel.jsx';
 
 const MAX_CHARS = 2000;
+
+/** The unsent new report saved in this browser (see Workbench), or empty fields. */
+function loadDraft(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) ?? 'null');
+    if (saved && typeof saved === 'object') return { ...EMPTY_FIELDS, ...saved };
+  } catch { /* ignore */ }
+  return EMPTY_FIELDS;
+}
 
 const fieldsOf = (a) => ({
   observed_behavior:  a?.observed_behavior ?? '',
@@ -27,10 +36,11 @@ const CHECKS = [
   { key: 'fixes',     title: 'Fix suggestions',   sub: 'Points at the exact sentences to improve' },
 ];
 
-function checkStates(mode, attempt, runStep) {
-  if (mode === 'running') return CHECKS.map((_, i) => (i < runStep ? 'ok' : i === runStep ? 'run' : 'wait'));
+function checkStates(mode, attempt) {
+  if (mode === 'running') return CHECKS.map(() => 'run');
   if (!attempt) return CHECKS.map(() => 'idle');
   if (attempt.status === 'rejected_incomplete') return ['fail', 'skip', 'skip'];
+  if (attempt.gate_overridden) return ['skip', attempt.passed ? 'ok' : 'fail', 'ok'];
   return ['ok', attempt.passed ? 'ok' : 'fail', 'ok'];
 }
 
@@ -38,6 +48,7 @@ function checkDetail(key, state, attempt) {
   if (!attempt || state === 'run' || state === 'wait' || state === 'idle') return null;
   if (key === 'structure') {
     if (state === 'fail') return `Missing: ${(attempt.missing_sections ?? []).map(c => SECTION_NAMES[c] ?? c).join(', ')}`;
+    if (attempt.gate_overridden) return `Sent anyway (not found: ${(attempt.gate_missing_sections ?? []).map(c => SECTION_NAMES[c] ?? c).join(', ')})`;
     return 'All three parts found';
   }
   if (key === 'score') {
@@ -59,13 +70,15 @@ const STATE_ICON = {
 };
 
 export function Checks({ mode, attempt }) {
-  const [runStep, setRunStep] = useState(0);
+  // Seconds since the check started, so a slow run can say so honestly.
+  const [elapsed, setElapsed] = useState(0);
   useEffect(() => {
-    if (mode !== 'running') { setRunStep(0); return undefined; }
-    const t = setInterval(() => setRunStep(s => Math.min(s + 1, CHECKS.length - 1)), 1800);
+    setElapsed(0);
+    if (mode !== 'running') return undefined;
+    const t = setInterval(() => setElapsed(s => s + 1), 1000);
     return () => clearInterval(t);
   }, [mode]);
-  const states = checkStates(mode, attempt, runStep);
+  const states = checkStates(mode, attempt);
   return (
     <ol className="checks" aria-live="polite">
       {CHECKS.map((c, i) => {
@@ -81,6 +94,13 @@ export function Checks({ mode, attempt }) {
           </li>
         );
       })}
+      {mode === 'running' && (
+        <li className="check-note muted">
+          {elapsed < 15
+            ? 'This usually takes 5 to 20 seconds.'
+            : `Still working (${elapsed}s). The scoring service is busy, so this can take up to a minute. Please keep this page open.`}
+        </li>
+      )}
     </ol>
   );
 }
@@ -92,10 +112,13 @@ export function Revisions({ attempts, draftOpen, viewIdx, onPick }) {
   const items = attempts.map((a, i) => {
     const incomplete = a.status === 'rejected_incomplete';
     const tone = incomplete ? 'bad' : a.passed ? 'good' : 'bad';
-    return { i, label: `Rev ${a.attempt_number}`, sub: incomplete ? 'Incomplete' : `${a.total_score ?? 0}/100`, tone };
+    const free = incomplete && a.revision != null;   // a rejection that did not use a revision
+    return { i, free, label: free ? 'Check' : `Rev ${revOf(a)}`, sub: incomplete ? 'Incomplete' : `${a.total_score ?? 0}/100`, tone };
   });
-  if (draftOpen) items.push({ i: attempts.length, label: `Rev ${attempts.length + 1}`, sub: 'Draft', tone: 'draft' });
-  const empty = Math.max(0, MAX_ATTEMPTS - items.length);
+  const used = revisionsUsed(attempts);
+  if (draftOpen) items.push({ i: attempts.length, label: `Rev ${used + 1}`, sub: 'Draft', tone: 'draft' });
+  const empty = Math.max(0, MAX_ATTEMPTS - used - (draftOpen ? 1 : 0));
+  const firstEmpty = used + (draftOpen ? 1 : 0) + 1;
   return (
     <div className="revs" role="tablist" aria-label="Revisions">
       {items.map((it, k) => (
@@ -109,7 +132,7 @@ export function Revisions({ attempts, draftOpen, viewIdx, onPick }) {
       {Array.from({ length: empty }, (_, k) => (
         <span key={`e${k}`} className="rev-wrap">
           {(items.length + k) > 0 && <span className="rev-line" aria-hidden="true" />}
-          <span className="rev rev-empty"><b>Rev {items.length + k + 1}</b><small>Not used</small></span>
+          <span className="rev rev-empty"><b>Rev {firstEmpty + k}</b><small>Not used</small></span>
         </span>
       ))}
     </div>
@@ -185,10 +208,11 @@ function Rubric() {
  * reporter fixes the text while reading the findings.
  */
 export default function Workbench({ threadId }) {
-  const { api, navigate, refreshHistory, toast } = useApp();
+  const { api, navigate, refreshHistory, toast, auth } = useApp();
+  const draftKey = `draft:${auth?.email ?? 'anon'}`;
 
   const [thread, setThread]   = useState(null);
-  const [fields, setFields]   = useState(EMPTY_FIELDS);
+  const [fields, setFields]   = useState(() => (threadId ? EMPTY_FIELDS : loadDraft(draftKey)));
   const [running, setRunning] = useState(false);
   const [viewIdx, setViewIdx] = useState(null);       // null = latest / draft
   const [loading, setLoading] = useState(false);
@@ -203,7 +227,11 @@ export default function Workbench({ threadId }) {
 
   useEffect(() => {
     setError(null); setViewIdx(null);
-    if (!threadId) { setThread(null); setNotFound(false); setFields(EMPTY_FIELDS); return undefined; }
+    if (!threadId) {
+      setThread(null); setNotFound(false);
+      setFields(loadDraft(draftKey));
+      return undefined;
+    }
     if (thread?.thread_id === threadId) return undefined;   // just created here
     let cancelled = false;
     setLoading(true);
@@ -214,6 +242,18 @@ export default function Workbench({ threadId }) {
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadId, loadThread]);
+
+  // User edits go through here. An unsent new report is saved in this browser
+  // as it is typed, so a logout or reload does not lose it.
+  const editFields = useCallback((update) => {
+    setFields(prev => {
+      const next = typeof update === 'function' ? update(prev) : update;
+      if (!threadId) {
+        try { localStorage.setItem(draftKey, JSON.stringify(next)); } catch { /* storage may be blocked */ }
+      }
+      return next;
+    });
+  }, [threadId, draftKey]);
 
   const attempts = thread?.attempts ?? [];
   const last = attempts[attempts.length - 1];
@@ -242,16 +282,17 @@ export default function Workbench({ threadId }) {
   const ready = SECTIONS.every(s => fields[s.key].trim().length > 0);
   const changed = !last || SECTIONS.some(s => fields[s.key] !== (last[s.key] ?? ''));
 
-  const submit = async () => {
+  const submit = async ({ skipGate = false } = {}) => {
     if (!ready || running) return;
     const sent = { ...fields };
     setError(null); setRunning(true); setViewIdx(null);
     try {
-      const res = await api('/reports', { method: 'POST', body: { ...sent, ...(threadId ? { thread_id: threadId } : {}) } });
+      const res = await api('/reports', { method: 'POST', body: { ...sent, ...(threadId ? { thread_id: threadId } : {}), ...(skipGate ? { skip_gate: true } : {}) } });
       const data = res.data ?? {};
       if (data.thread_id && (res.status === 200 || data.status === 'rejected_incomplete')) {
         const full = await loadThread(data.thread_id);
         if (full) {
+          try { localStorage.removeItem(draftKey); } catch { /* ignore */ }
           setFields(sent);
           if (!threadId) navigate(`t/${data.thread_id}`);
           refreshHistory();
@@ -282,7 +323,9 @@ export default function Workbench({ threadId }) {
   }
 
   const isNew = !threadId;
-  const nextRev = attempts.length + 1;
+  const nextRev = revisionsUsed(attempts) + 1;
+  // "Send anyway" is offered on the latest result when it was a structure rejection.
+  const canSendAnyway = draftOpen && !isNew && last?.status === 'rejected_incomplete' && inspected === last && ready;
 
   return (
     <div className="bench" onKeyDown={onKeyDown}>
@@ -303,7 +346,7 @@ export default function Workbench({ threadId }) {
             <div className="samples">
               <span className="muted">Load a sample:</span>
               {EXAMPLES.map(ex => (
-                <button key={ex.id} className="btn btn-sm" onClick={() => setFields(ex.fields)}>{ex.label.replace(/^Try an? /, '')}</button>
+                <button key={ex.id} className="btn btn-sm" onClick={() => editFields(ex.fields)}>{ex.label.replace(/^Try an? /, '')}</button>
               ))}
             </div>
           )}
@@ -320,14 +363,14 @@ export default function Workbench({ threadId }) {
               {!viewingDraft && shown && (
                 <div className="viewing-note">
                   <Eye size={15} aria-hidden="true" />
-                  {finished && idx === attempts.length - 1 ? 'Final revision' : `Viewing revision ${shown.attempt_number}`}
+                  {finished && idx === attempts.length - 1 ? 'Final revision' : `Viewing revision ${revOf(shown)}`}
                   <span className="muted"> · sent {formatDateTime(shown.submitted_at)}</span>
                   {draftOpen && <button className="btn btn-sm btn-ghost" style={{ marginLeft: 'auto' }} onClick={() => setViewIdx(null)}>Back to draft</button>}
                 </div>
               )}
               <ReportForm
                 fields={viewingDraft || isNew ? fields : fieldsOf(shown)}
-                setFields={setFields}
+                setFields={editFields}
                 readOnly={!(viewingDraft || isNew) || running}
                 missing={viewingDraft ? missing : (shown?.missing_sections ?? [])}
                 autoFocus={isNew && window.innerWidth > 980}
@@ -339,7 +382,7 @@ export default function Workbench({ threadId }) {
                   <span className="note"><Lock size={13} aria-hidden="true" />Text is only used to score the report. Ctrl + Enter runs the check.</span>
                   <span className="grow" />
                   {!isNew && <span className="muted" style={{ fontSize: 13 }}>Revision {nextRev} of {MAX_ATTEMPTS}</span>}
-                  <button className="btn btn-primary" onClick={submit} disabled={!ready || running || (!isNew && !changed)}
+                  <button className="btn btn-primary" onClick={() => submit()} disabled={!ready || running || (!isNew && !changed)}
                     title={!isNew && !changed ? 'Change something first' : undefined}>
                     {running
                       ? <><Loader2 size={16} className="spin" aria-hidden="true" />Checking...</>
@@ -354,7 +397,7 @@ export default function Workbench({ threadId }) {
                   <div className="grow">
                     <b>{outcome === 'passed' ? 'Ready for the development team' : 'Handed to a manager'}</b>
                     <p className="muted">{outcome === 'passed'
-                      ? `Passed on revision ${last?.attempt_number}.`
+                      ? `Passed on revision ${revOf(last)}.`
                       : `All ${MAX_ATTEMPTS} revisions were used.${thread?.review ? '' : ' A manager will review it and leave a note.'}`}</p>
                   </div>
                   {outcome === 'passed' && (
@@ -375,7 +418,7 @@ export default function Workbench({ threadId }) {
         <div className="side-title">
           <ScanSearch size={17} aria-hidden="true" />
           <b>Quality inspection</b>
-          {inspected && !running && <span className="muted" style={{ fontSize: 12.5, marginLeft: 'auto' }}>Rev {inspected.attempt_number}</span>}
+          {inspected && !running && <span className="muted" style={{ fontSize: 12.5, marginLeft: 'auto' }}>Rev {revOf(inspected)}</span>}
         </div>
 
         <Checks mode={running ? 'running' : 'done'} attempt={running ? null : inspected} />
@@ -388,7 +431,7 @@ export default function Workbench({ threadId }) {
               <p className="stale"><AlertTriangle size={14} aria-hidden="true" />Your draft has changed since this check. Re-check to update the score.</p>
             )}
             {inspected.status === 'rejected_incomplete'
-              ? <IncompleteMessage attempt={inspected} />
+              ? <IncompleteMessage attempt={inspected} onSendAnyway={canSendAnyway ? () => submit({ skipGate: true }) : null} sending={running} />
               : <ResultPanel attempt={inspected} canRate={inspected === last} editable={draftOpen} onGoTo={goTo} />}
           </div>
         )}

@@ -6,7 +6,7 @@ import {
 import { useApp } from '../lib/app-context.js';
 import { hashQuery } from '../lib/hooks.js';
 import {
-  MAX_ATTEMPTS, displayName, initials, fmtHours, waitTone, timeAgo, formatDateTime, shortIssueTag, refId, tone,
+  MAX_ATTEMPTS, revOf, displayName, initials, fmtHours, waitTone, timeAgo, formatDateTime, shortIssueTag, refId, tone,
 } from '../lib/format.js';
 import { IncompleteMessage } from '../components/Messages.jsx';
 import ResultPanel, { groupRecs } from '../components/ResultPanel.jsx';
@@ -302,7 +302,7 @@ function DetailPage({ tab, threadId }) {
 
         <div className="viewing-note">
           <Eye size={15} aria-hidden="true" />
-          {idx === attempts.length - 1 ? `Final revision (${shown.attempt_number} of ${MAX_ATTEMPTS})` : `Revision ${shown.attempt_number}`}
+          {idx === attempts.length - 1 ? `Final revision (${revOf(shown)} of ${MAX_ATTEMPTS})` : `Revision ${revOf(shown)}`}
           <span className="muted"> · sent {formatDateTime(shown.submitted_at)}</span>
         </div>
         <ReportForm
@@ -325,7 +325,7 @@ function DetailPage({ tab, threadId }) {
 
         <div className="side-title" style={{ marginTop: 18 }}>
           <b>Quality inspection</b>
-          <span className="muted" style={{ fontSize: 12.5, marginLeft: 'auto' }}>Rev {shown.attempt_number}</span>
+          <span className="muted" style={{ fontSize: 12.5, marginLeft: 'auto' }}>Rev {revOf(shown)}</span>
         </div>
         <Checks mode="done" attempt={shown} />
         {shown.status === 'rejected_incomplete'

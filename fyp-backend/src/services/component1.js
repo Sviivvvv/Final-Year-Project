@@ -81,6 +81,43 @@ async function classifyReport(text) {
 }
 
 /**
+ * Field-aware structure check: POST :8000/classify_fields.
+ *
+ * Each box is checked on its own: Observed Behaviour must contain an OB
+ * sentence, Expected Behaviour an EB sentence, Steps to Reproduce an S2R
+ * sentence. Replaced classifyReport() for the gate on 10 Dec 2026 because
+ * joining the boxes into one text wrongly rejected half of complete held-out
+ * reports (50% vs 27%).
+ *
+ * @returns {{ complete, sentences, fields, missingSections, missingSectionsReadable }}
+ */
+async function classifyFields(fields) {
+  const c1Url = process.env.COMPONENT1_URL || 'http://127.0.0.1:8000';
+
+  let response;
+  try {
+    response = await axios.post(`${c1Url}/classify_fields`, fields, {
+      headers: { 'Content-Type': 'application/json' },
+      timeout: 30_000,
+    });
+  } catch (err) {
+    const detail = err.response?.data?.detail ?? err.message;
+    const wrapped = new Error(`Component 1 unreachable or returned an error: ${JSON.stringify(detail)}`);
+    wrapped.upstreamStatus = err.response?.status;
+    throw wrapped;
+  }
+
+  const { complete, sentences, fields: perField, missing } = response.data;
+  return {
+    complete,
+    sentences,
+    fields: perField,
+    missingSections: missing,
+    missingSectionsReadable: missing.map(s => `${SECTION_NAMES[s]} (${s})`),
+  };
+}
+
+/**
  * Reshapes Component 1 sentences into the dict shape that Component 2's
  * _format_component1_context() expects.
  *
@@ -103,4 +140,4 @@ function reshapeForContext(sentences) {
   };
 }
 
-module.exports = { classifyReport, reshapeForContext };
+module.exports = { classifyReport, classifyFields, reshapeForContext };

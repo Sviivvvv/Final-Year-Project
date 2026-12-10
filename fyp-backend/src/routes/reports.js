@@ -21,8 +21,14 @@
  * Resubmission model:
  *   - Each attempt is its own document linked by `thread_id`, preserving the
  *     full history rather than updating in place.
- *   - A structural rejection or a scored-but-failed report counts as a failed
- *     attempt. The 3rd failure marks the document `escalated: true`.
+ *   - Only a scored report uses up a revision (3 per thread). The 3rd scored
+ *     failure marks the document `escalated: true`.
+ *   - A structure-check rejection is stored for the history but does not use
+ *     up a revision: the model rejects about 1 in 4 complete reports (gate
+ *     simulation, 10 Dec 2026), so it should not cost the reporter a try.
+ *   - After a rejection the reporter may "send anyway" (skip_gate: true). The
+ *     report is then scored as normal and stored with gate_overridden: true and
+ *     the parts the gate could not find, so overrides can be analysed.
  *   - A thread that passed, or was escalated, cannot be resubmitted.
  *   - Concurrency: an in-process lock rejects a second request for the same
  *     thread while one is being scored, and a unique (thread_id,
@@ -35,9 +41,9 @@ const { ObjectId } = require('mongodb');
 const router       = express.Router();
 
 const { getDb }                             = require('../db');
-const { classifyReport, reshapeForContext } = require('../services/component1');
+const { classifyFields, reshapeForContext } = require('../services/component1');
 const { scoreReport }                       = require('../services/component2');
-const { computeAnalytics, summarizeThreads, threadOutcome } = require('../services/analytics');
+const { computeAnalytics, summarizeThreads, threadOutcome, revisionsUsed } = require('../services/analytics');
 const { requireRole }                       = require('../middleware/auth');
 
 const MAX_ATTEMPTS = 3;
@@ -129,7 +135,7 @@ router.get('/threads', requireRole(['qa', 'manager', 'admin']), wrap(async (req,
   const docs = await reports
     .find(query)
     .project({ // keep the payload small: no recommendations / reasoning here
-      thread_id: 1, attempt_number: 1, user_email: 1, observed_behavior: 1,
+      thread_id: 1, attempt_number: 1, revision: 1, user_email: 1, observed_behavior: 1,
       status: 1, total_score: 1, passed: 1, escalated: 1, submitted_at: 1, manager_review: 1,
       'recommendations.issue': 1,
     })
@@ -299,6 +305,7 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
     expected_behavior,
     steps_to_reproduce,
     thread_id: incomingThreadId,
+    skip_gate,
   } = req.body ?? {};
 
   // 1. Input validation ------------------------------------------------------
@@ -334,12 +341,18 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
 
   if (priorAttempts.some(a => a.escalated === true)) {
     return res.status(409).json({
-      error:     `This report thread was escalated to a Manager after ${MAX_ATTEMPTS} failed attempts and can no longer be resubmitted here.`,
+      error:     `This report thread was escalated to a Manager after ${MAX_ATTEMPTS} failed revisions and can no longer be resubmitted here.`,
       thread_id: incomingThreadId,
     });
   }
 
+  // attempt_number numbers every submission (unique per thread); revision
+  // counts only the ones that use up a try.
   const attemptNumber = priorAttempts.length + 1;
+  const revision      = revisionsUsed(priorAttempts) + 1;
+  // "Send anyway" is offered only straight after a structure-check rejection.
+  const lastPrior     = priorAttempts[priorAttempts.length - 1];
+  const overrideGate  = skip_gate === true && lastPrior?.status === 'rejected_incomplete';
   const docId    = new ObjectId();
   const threadId = incomingThreadId || docId.toString();
 
@@ -357,6 +370,7 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
       thread_id:          threadId,
       user_email:         req.user.email,
       attempt_number:     attemptNumber,
+      revision,
       submitted_at:       submittedAt,
       observed_behavior:  observed_behavior.trim(),
       expected_behavior:  expected_behavior.trim(),
@@ -383,25 +397,27 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
     // 3. Component 1 — structure gate ---------------------------------------
     let c1;
     try {
-      c1 = await classifyReport(reportText);
+      c1 = await classifyFields({
+        observed_behavior:  observed_behavior.trim(),
+        expected_behavior:  expected_behavior.trim(),
+        steps_to_reproduce: steps_to_reproduce.trim(),
+      });
     } catch (err) {
       console.error('[C1 error]', err.message);
       return res.status(502).json({
-        error:  'Component 1 (structure classifier) is currently unavailable.',
-        detail: err.message,
+        error: 'The structure check is not running right now, so your report was not checked. '
+             + 'This did not use up one of your attempts. Please try again in a minute.',
       });
     }
 
-    // 4. Gate: structurally incomplete --------------------------------------
-    if (!c1.complete) {
-      const escalated = attemptNumber >= MAX_ATTEMPTS;
-
+    // 4. Gate: structurally incomplete (does not use up a revision) ---------
+    if (!c1.complete && !overrideGate) {
       const ok = await insertAttempt({
         ...base,
         status:           'rejected_incomplete',
         missing_sections: c1.missingSections,
         passed:           false,
-        escalated,
+        escalated:        false,
       });
       if (!ok) return;
 
@@ -410,11 +426,11 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
         report_id:          docId.toString(),
         thread_id:          threadId,
         attempt_number:     attemptNumber,
-        attempts_remaining: escalated ? 0 : MAX_ATTEMPTS - attemptNumber,
-        escalated,
-        message:            escalated
-          ? `Report is missing required sections: ${c1.missingSectionsReadable.join(', ')}. This was attempt ${attemptNumber} of ${MAX_ATTEMPTS} — the report has been escalated to a Manager and can no longer be resubmitted.`
-          : `Report is missing required sections: ${c1.missingSectionsReadable.join(', ')}.`,
+        revision,
+        attempts_remaining: MAX_ATTEMPTS - revision + 1,
+        escalated:          false,
+        can_send_anyway:    true,
+        message:            `The structure check could not find: ${c1.missingSectionsReadable.join(', ')}. This did not use up one of your revisions.`,
         missing_sections:   c1.missingSections,
       });
     }
@@ -427,14 +443,18 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
       c2 = await scoreReport(reportText, c1Context);
     } catch (err) {
       console.error('[C2 error]', err.message);
+      const busy = /503|UNAVAILABLE|429|RESOURCE_EXHAUSTED|high demand/i.test(err.message);
       return res.status(502).json({
-        error:  'Component 2 (content scorer) is currently unavailable.',
-        detail: err.message,
+        error: busy
+          ? 'The scoring service is very busy right now and could not mark your report. '
+            + 'This did not use up one of your attempts. Please try again in a minute.'
+          : 'The scoring service is not available right now, so your report was not marked. '
+            + 'This did not use up one of your attempts. Please try again in a minute.',
       });
     }
 
     const passed    = c2.passed ?? false;
-    const escalated = !passed && attemptNumber >= MAX_ATTEMPTS;
+    const escalated = !passed && revision >= MAX_ATTEMPTS;
 
     const ok = await insertAttempt({
       ...base,
@@ -447,6 +467,9 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
       deductions_applied: c2.deductions_applied ?? [],
       c2_parsed_ok:       c2.parsed_ok          ?? false,
       c2_error:           c2.error              ?? null,
+      c2_model:           c2.model_used         ?? null,
+      gate_overridden:    overrideGate && !c1.complete,
+      ...(overrideGate && !c1.complete ? { gate_missing_sections: c1.missingSections } : {}),
       escalated,
     });
     if (!ok) return;
@@ -456,7 +479,8 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
       report_id:          docId.toString(),
       thread_id:          threadId,
       attempt_number:     attemptNumber,
-      attempts_remaining: passed ? null : (escalated ? 0 : MAX_ATTEMPTS - attemptNumber),
+      revision,
+      attempts_remaining: passed ? null : (escalated ? 0 : MAX_ATTEMPTS - revision),
       escalated,
       total_score:        c2.total_score,
       passed,
@@ -469,7 +493,7 @@ router.post('/', requireRole('qa'), wrap(async (req, res) => {
 
     if (!c2.parsed_ok && c2.error) response.scoring_warning = c2.error;
     if (escalated) {
-      response.message = `This was attempt ${attemptNumber} of ${MAX_ATTEMPTS} and did not pass. The report has been escalated to a Manager and can no longer be resubmitted.`;
+      response.message = `This was revision ${revision} of ${MAX_ATTEMPTS} and did not pass. The report has been escalated to a Manager and can no longer be resubmitted.`;
     }
 
     return res.status(200).json(response);

@@ -247,3 +247,4 @@
   .bench-actions .btn-primary { width: 100%; }
   .rev-line { width: 12px; }
 }
+.check-note { padding: 8px 10px 6px; font-size: 12.5px; border-top: 1px dashed var(--line); }

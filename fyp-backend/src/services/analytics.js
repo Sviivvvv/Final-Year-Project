@@ -37,6 +37,18 @@ function groupByThread(docs) {
   return map;
 }
 
+/**
+ * Revision number of an attempt. A structure-check rejection does not use up a
+ * revision, so it shares the number of the revision that follows it. Older
+ * documents (before 10 Dec 2026) have no `revision` field and every attempt
+ * counted, so they fall back to attempt_number.
+ */
+const revOf = (a) => a.revision ?? a.attempt_number;
+
+/** Revisions used so far in a thread (scored attempts only, or legacy attempts). */
+const revisionsUsed = (attempts) =>
+  attempts.filter(a => a.revision == null || a.status === 'scored').length;
+
 function threadOutcome(attempts) {
   if (attempts.some(a => a.passed === true)) return 'passed';
   if (attempts.some(a => a.escalated === true)) return 'escalated';
@@ -58,7 +70,8 @@ function summarizeThreads(docs) {
       thread_id:    threadId,
       user_email:   first.user_email ?? null,
       title:        (first.observed_behavior ?? '').slice(0, 90),
-      attempts:     attempts.length,
+      attempts:     revOf(last),          // revision the latest submission belongs to
+      submissions:  attempts.length,
       outcome:      threadOutcome(attempts),
       latest_report_id: last._id.toString(),
       latest_status:    last.status,
@@ -122,8 +135,8 @@ function computeAnalytics(docs, { days = null, withReporters = false } = {}) {
     const outcome = threadOutcome(attempts);
     if (outcome === 'passed') {
       const passDoc = attempts.find(a => a.passed === true);
-      passAttemptNumbers.push(passDoc.attempt_number);
-      if (passDoc.attempt_number === 1) passedFirst += 1; else passedRevised += 1;
+      passAttemptNumbers.push(revOf(passDoc));
+      if (revOf(passDoc) === 1) passedFirst += 1; else passedRevised += 1;
     } else if (outcome === 'escalated') escalated += 1;
     else inProgress += 1;
   }
@@ -336,4 +349,4 @@ function computeManagerStats(escalatedDocs, managerEmails = [], now = Date.now()
   };
 }
 
-module.exports = { computeManagerStats, computeAnalytics, summarizeThreads, threadOutcome, groupByThread, issueTag, PASS_THRESHOLD, DIMENSION_MAX };
+module.exports = { computeManagerStats, computeAnalytics, summarizeThreads, threadOutcome, revOf, revisionsUsed, groupByThread, issueTag, PASS_THRESHOLD, DIMENSION_MAX };

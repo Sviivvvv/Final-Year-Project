@@ -62,7 +62,7 @@ async function scoreReport(reportText, component1Context = null) {
       },
       {
         headers: { 'Content-Type': 'application/json' },
-        timeout: 60_000, // Gemini can be slow; give it a full minute
+        timeout: 120_000, // Gemini can be slow, and Component 2 retries short outages
       }
     );
   } catch (err) {

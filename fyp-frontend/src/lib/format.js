@@ -191,3 +191,14 @@ export function feedbackAsText(a) {
   }
   return lines.join('\n');
 }
+
+/**
+ * Revision number shown to people. A structure-check rejection does not use up
+ * a revision, so it shares the number of the next one. Older reports have no
+ * `revision` field and every attempt counted.
+ */
+export const revOf = (a) => a?.revision ?? a?.attempt_number;
+
+/** Revisions used so far: scored attempts (or every attempt, for older reports). */
+export const revisionsUsed = (attempts) =>
+  (attempts ?? []).filter(a => a.revision == null || a.status !== 'rejected_incomplete').length;
